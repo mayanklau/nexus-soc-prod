@@ -1,0 +1,400 @@
+# =============================================================================
+# NEXUS-SOC  —  Production-Grade Test Stack (Digital Twin + Agent Fleet)
+# =============================================================================
+# Bring up:   make up
+# Tear down:  make down
+# Full test:  make e2e
+# =============================================================================
+
+x-agent-base: &agent-base
+  build:
+    context: ./agents
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  environment:
+    KAFKA_BOOTSTRAP: kafka:9092
+    REDIS_URL: redis://redis:6379/0
+    NEO4J_URI: bolt://neo4j:7687
+    NEO4J_USER: neo4j
+    NEO4J_PASSWORD: ${NEO4J_PASSWORD:-nexus-soc-dev}
+    CHROMA_HOST: chromadb
+    CHROMA_PORT: 8000
+    POSTGRES_DSN: postgresql://nexus:${POSTGRES_PASSWORD:-nexus-soc-dev}@postgres:5432/nexus_soc
+    OPENSEARCH_URL: http://opensearch:9200
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+    LOG_LEVEL: INFO
+  networks: [nexus]
+  depends_on:
+    kafka: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    postgres: { condition: service_healthy }
+
+networks:
+  nexus:
+    driver: bridge
+  twin:
+    driver: bridge
+    internal: false
+
+volumes:
+  kafka-data:
+  redis-data:
+  neo4j-data:
+  chroma-data:
+  pg-data:
+  opensearch-data:
+  grafana-data:
+  prom-data:
+  minio-data:
+
+services:
+  # ---------------------------------------------------------------------------
+  # Messaging / Streaming
+  # ---------------------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      zookeeper: { condition: service_healthy }
+    ports:
+      - "9094:9094"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 6
+      KAFKA_LOG_RETENTION_HOURS: 72
+    volumes: [kafka-data:/var/lib/kafka/data]
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 15
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      kafka: { condition: service_healthy }
+    networks: [nexus]
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        for t in raw.logs normalized.events detections.raw detections.triaged \
+                 alerts.enriched incidents.open incidents.update \
+                 remediation.requested remediation.approved remediation.executed \
+                 hunt.queries forensics.jobs exploit.findings compliance.events \
+                 orchestrator.commands orchestrator.audit; do
+          kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists \
+            --topic $$t --partitions 6 --replication-factor 1
+        done
+        echo "topics created"
+
+  # ---------------------------------------------------------------------------
+  # State / Memory stack
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "1gb", "--maxmemory-policy", "allkeys-lru"]
+    volumes: [redis-data:/data]
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      retries: 5
+
+  neo4j:
+    image: neo4j:5.20-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-nexus-soc-dev}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_max__size: 2G
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
+    ports: ["7474:7474", "7687:7687"]
+    volumes: [neo4j-data:/data]
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p ${NEO4J_PASSWORD:-nexus-soc-dev} 'RETURN 1' || exit 1"]
+      interval: 15s
+      retries: 10
+
+  chromadb:
+    image: chromadb/chroma:0.5.5
+    environment:
+      IS_PERSISTENT: "TRUE"
+      ANONYMIZED_TELEMETRY: "FALSE"
+    volumes: [chroma-data:/chroma/chroma]
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/heartbeat"]
+      interval: 15s
+      retries: 10
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexus-soc-dev}
+      POSTGRES_DB: nexus_soc
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./infra/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nexus -d nexus_soc"]
+      interval: 10s
+      retries: 10
+
+  opensearch:
+    image: opensearchproject/opensearch:2.15.0
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms1g -Xmx1g"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    volumes: [opensearch-data:/usr/share/opensearch/data]
+    ports: ["9200:9200"]
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      retries: 15
+
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: nexus
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-nexus-soc-dev}
+    volumes: [minio-data:/data]
+    ports: ["9001:9001"]
+    networks: [nexus]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 15s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # Observability
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom-data:/prometheus
+    ports: ["9090:9090"]
+    networks: [nexus]
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-nexus-soc-dev}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3001:3000"]
+    networks: [nexus]
+    depends_on: [prometheus]
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.108.0
+    command: ["--config=/etc/otel-config.yaml"]
+    volumes:
+      - ./monitoring/otel-config.yaml:/etc/otel-config.yaml:ro
+    networks: [nexus]
+
+  # ---------------------------------------------------------------------------
+  # Data pipeline (ingest -> normalize -> Kafka)
+  # ---------------------------------------------------------------------------
+  log-ingester:
+    build: ./data-pipeline/ingester
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      INGESTER_PORT: 8080
+    ports: ["8080:8080"]
+    networks: [nexus]
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  ocsf-normalizer:
+    build: ./data-pipeline/normalizer
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      INPUT_TOPIC: raw.logs
+      OUTPUT_TOPIC: normalized.events
+    networks: [nexus]
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  # ---------------------------------------------------------------------------
+  # Agent Fleet
+  # ---------------------------------------------------------------------------
+  detection-agent:
+    <<: *agent-base
+    command: ["python", "-m", "detection.main"]
+    ports: ["9101:9100"]
+
+  triage-agent:
+    <<: *agent-base
+    command: ["python", "-m", "triage.main"]
+    ports: ["9102:9100"]
+
+  threat-intel-agent:
+    <<: *agent-base
+    command: ["python", "-m", "threat_intel.main"]
+    ports: ["9103:9100"]
+
+  ir-agent:
+    <<: *agent-base
+    command: ["python", "-m", "ir.main"]
+    ports: ["9104:9100"]
+
+  forensics-agent:
+    <<: *agent-base
+    command: ["python", "-m", "forensics.main"]
+    ports: ["9105:9100"]
+
+  compliance-agent:
+    <<: *agent-base
+    command: ["python", "-m", "compliance.main"]
+    ports: ["9106:9100"]
+
+  investigation-agent:
+    <<: *agent-base
+    command: ["python", "-m", "investigation.main"]
+    ports: ["9107:9100"]
+
+  hunting-agent:
+    <<: *agent-base
+    command: ["python", "-m", "hunting.main"]
+    ports: ["9108:9100"]
+
+  exploitation-agent:
+    <<: *agent-base
+    command: ["python", "-m", "exploitation.main"]
+    ports: ["9109:9100"]
+
+  remediation-agent:
+    <<: *agent-base
+    command: ["python", "-m", "remediation.main"]
+    ports: ["9110:9100"]
+
+  orchestrator-agent:
+    <<: *agent-base
+    command: ["python", "-m", "orchestrator.main"]
+    ports: ["9100:9100"]
+
+  # ---------------------------------------------------------------------------
+  # Control plane API + UI
+  # ---------------------------------------------------------------------------
+  control-api:
+    build: ./orchestrator
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      POSTGRES_DSN: postgresql://nexus:${POSTGRES_PASSWORD:-nexus-soc-dev}@postgres:5432/nexus_soc
+      REDIS_URL: redis://redis:6379/0
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-nexus-soc-dev}
+    ports: ["8000:8000"]
+    networks: [nexus]
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+
+  soc-ui:
+    build: ./frontend
+    ports: ["3000:80"]
+    networks: [nexus]
+    depends_on: [control-api]
+
+  # ---------------------------------------------------------------------------
+  # Digital Twin — vulnerable environment for end-to-end tests
+  # ---------------------------------------------------------------------------
+  twin-web:
+    build: ./digital-twin/targets
+    hostname: twin-web
+    networks:
+      twin:
+        aliases: [web.twin.local]
+    environment:
+      TARGET_PROFILE: web-app
+    ports: ["8081:80"]
+
+  twin-db:
+    image: postgres:16-alpine
+    hostname: twin-db
+    environment:
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: weakpassword
+      POSTGRES_DB: customers
+    networks:
+      twin:
+        aliases: [db.twin.local]
+
+  twin-endpoint:
+    build: ./digital-twin/targets
+    hostname: twin-endpoint
+    environment:
+      TARGET_PROFILE: endpoint
+    networks:
+      twin:
+        aliases: [ep1.twin.local]
+
+  twin-firewall:
+    build: ./digital-twin/firewall
+    hostname: twin-firewall
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      FIREWALL_LOG_TOPIC: raw.logs
+    networks:
+      - twin
+      - nexus
+    ports: ["8088:8088"]
+
+  twin-attacker:
+    build: ./digital-twin/attacker
+    hostname: twin-attacker
+    environment:
+      TARGET_WEB: http://web.twin.local
+      TARGET_EP: http://ep1.twin.local
+      FIREWALL_API: http://twin-firewall:8088
+    networks: [twin]
+    depends_on: [twin-web, twin-endpoint, twin-firewall]
+    profiles: ["attack"]
+
+  # ---------------------------------------------------------------------------
+  # BAS / scenario runner
+  # ---------------------------------------------------------------------------
+  bas-runner:
+    build: ./bas
+    environment:
+      CONTROL_API: http://control-api:8000
+      FIREWALL_API: http://twin-firewall:8088
+      TARGET_WEB: http://web.twin.local
+    networks:
+      - nexus
+      - twin
+    profiles: ["test"]
+    depends_on: [control-api, twin-firewall]

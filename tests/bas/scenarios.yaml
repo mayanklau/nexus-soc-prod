@@ -1,0 +1,32 @@
+# BAS scenario definitions — extend freely.
+scenarios:
+  - name: t1190_sqli
+    mitre: T1190
+    ingest:
+      source: twin-web
+      src_ip: 203.0.113.13
+      message: "GET /search?q=1' OR 1=1--"
+    expect:
+      detection_rule: "SQLi attempt"
+      min_risk_score: 60
+      firewall_block: 203.0.113.13
+
+  - name: t1110_sshbrute
+    mitre: T1110
+    ingest:
+      source: twin-ep
+      src_ip: 203.0.113.13
+      message: "Failed password for root from 203.0.113.13 port 55122 ssh2"
+    expect:
+      detection_rule: "SSH brute force"
+      min_risk_score: 50
+
+  - name: t1059_powershell
+    mitre: T1059.001
+    ingest:
+      source: twin-ep
+      src_ip: 10.0.0.5
+      message: "powershell -enc JABzPSJodHRwOi8vYmFkLmV4YW1wbGUuY29tIg=="
+    expect:
+      detection_rule: "Suspicious shell"
+      min_risk_score: 60

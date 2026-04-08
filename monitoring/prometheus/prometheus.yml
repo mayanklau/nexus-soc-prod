@@ -1,0 +1,21 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+scrape_configs:
+  - job_name: 'agents'
+    static_configs:
+      - targets:
+          - 'detection-agent:9100'
+          - 'triage-agent:9100'
+          - 'threat-intel-agent:9100'
+          - 'ir-agent:9100'
+          - 'forensics-agent:9100'
+          - 'compliance-agent:9100'
+          - 'investigation-agent:9100'
+          - 'hunting-agent:9100'
+          - 'exploitation-agent:9100'
+          - 'remediation-agent:9100'
+          - 'orchestrator-agent:9100'
+  - job_name: 'control-api'
+    static_configs:
+      - targets: ['control-api:8000']
